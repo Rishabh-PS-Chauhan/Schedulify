@@ -163,7 +163,10 @@ class AIChatbot {
       // Fallback API service
       this.apiService = {
         request: async (endpoint, options = {}) => {
-          const url = `http://localhost:3000/api${endpoint}`;
+          const base =
+            (window.APP_CONFIG && window.APP_CONFIG.apiBaseUrl) ||
+            'http://localhost:3000/api';
+          const url = `${base}${endpoint}`;
           const headers = {
             'Content-Type': 'application/json',
             ...options.headers

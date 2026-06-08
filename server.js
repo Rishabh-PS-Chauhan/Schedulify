@@ -5,6 +5,10 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 require('dotenv').config({ path: './config.env' });
 
+const isServerless = Boolean(
+  process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME
+);
+
 const app = express();
 
 // Security middleware
@@ -12,65 +16,102 @@ app.use(helmet());
 
 // Rate limiting
 const limiter = rateLimit({
-  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000, // 15 minutes
-  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100, // limit each IP to 100 requests per windowMs
-  message: 'Too many requests from this IP, please try again later.'
+  windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 15 * 60 * 1000,
+  max: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100,
+  message: 'Too many requests from this IP, please try again later.',
 });
 app.use(limiter);
 
 // CORS configuration
-app.use(cors({
-  origin: [
-    process.env.FRONTEND_URL || 'http://localhost:5500',
-    'http://127.0.0.1:5500',
-    'http://localhost:5500'
-  ],
-  credentials: true
-}));
+app.use(
+  cors({
+    origin(origin, callback) {
+      const allowedOrigins = [
+        process.env.FRONTEND_URL,
+        'http://127.0.0.1:5500',
+        'http://localhost:5500',
+      ].filter(Boolean);
+
+      if (
+        !origin ||
+        allowedOrigins.includes(origin) ||
+        /\.netlify\.app$/.test(origin)
+      ) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error('Not allowed by CORS'));
+    },
+    credentials: true,
+  })
+);
+
+// Rewrite Netlify function paths back to /api routes
+if (isServerless) {
+  app.use((req, _res, next) => {
+    const prefix = '/.netlify/functions/api';
+    if (req.url.startsWith(prefix)) {
+      const rest = req.url.slice(prefix.length);
+      req.url = `/api${rest || ''}`;
+    }
+    next();
+  });
+}
 
 // Body parsing middleware
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-// MongoDB connection
+let dbPromise;
+
 const connectDB = async () => {
-  try {
-    const conn = await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/timetable_scheduler', {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
-    });
-    
-    console.log('✅ Connected to MongoDB successfully');
-    console.log(`📊 Database: ${conn.connection.name}`);
-    console.log(`🌐 Host: ${conn.connection.host}`);
-    
-    // Handle connection events
-    mongoose.connection.on('error', (err) => {
-      console.error('❌ MongoDB connection error:', err);
-    });
-    
-    mongoose.connection.on('disconnected', () => {
-      console.log('⚠️  MongoDB disconnected');
-    });
-    
-    mongoose.connection.on('reconnected', () => {
-      console.log('🔄 MongoDB reconnected');
-    });
-    
-  } catch (error) {
-    console.error('❌ MongoDB connection error:', error);
-    console.log('\n🔧 Troubleshooting tips:');
-    console.log('1. Check your MONGODB_URI in config.env');
-    console.log('2. Verify MongoDB Atlas cluster is running');
-    console.log('3. Check IP whitelist in MongoDB Atlas');
-    console.log('4. Verify database user credentials');
-    console.log('5. Ensure network connectivity');
-    process.exit(1);
+  if (mongoose.connection.readyState === 1) {
+    return mongoose.connection;
   }
+
+  if (dbPromise) {
+    return dbPromise;
+  }
+
+  dbPromise = mongoose
+    .connect(
+      process.env.MONGODB_URI ||
+        'mongodb://localhost:27017/timetable_scheduler',
+      {
+        useNewUrlParser: true,
+        useUnifiedTopology: true,
+        serverSelectionTimeoutMS: 10000,
+        maxPoolSize: 10,
+      }
+    )
+    .then((conn) => {
+      console.log('✅ Connected to MongoDB successfully');
+      console.log(`📊 Database: ${conn.connection.name}`);
+      console.log(`🌐 Host: ${conn.connection.host}`);
+      return conn;
+    })
+    .catch((error) => {
+      dbPromise = null;
+      console.error('❌ MongoDB connection error:', error);
+      if (!isServerless) {
+        console.log('\n🔧 Troubleshooting tips:');
+        console.log('1. Check your MONGODB_URI in config.env');
+        console.log('2. Verify MongoDB Atlas cluster is running');
+        console.log('3. Check IP whitelist in MongoDB Atlas');
+        console.log('4. Verify database user credentials');
+        console.log('5. Ensure network connectivity');
+        process.exit(1);
+      }
+      throw error;
+    });
+
+  return dbPromise;
 };
 
-// Connect to database
-connectDB();
+if (!isServerless) {
+  connectDB();
+}
 
 // Routes
 app.use('/api/auth', require('./routes/auth'));
@@ -92,7 +133,7 @@ app.get('/api/health', (req, res) => {
     status: 'success',
     message: 'Timetable Scheduler API is running',
     timestamp: new Date().toISOString(),
-    environment: process.env.NODE_ENV || 'development'
+    environment: process.env.NODE_ENV || 'development',
   });
 });
 
@@ -100,7 +141,7 @@ app.get('/api/health', (req, res) => {
 app.use('*', (req, res) => {
   res.status(404).json({
     status: 'error',
-    message: `Route ${req.originalUrl} not found`
+    message: `Route ${req.originalUrl} not found`,
   });
 });
 
@@ -110,16 +151,21 @@ app.use((err, req, res, next) => {
   res.status(err.status || 500).json({
     status: 'error',
     message: err.message || 'Internal server error',
-    ...(process.env.NODE_ENV === 'development' && { stack: err.stack })
+    ...(process.env.NODE_ENV === 'development' && { stack: err.stack }),
   });
 });
 
 const PORT = process.env.PORT || 3000;
 
-app.listen(PORT, () => {
-  console.log(`🚀 Server running on port ${PORT}`);
-  console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`🌐 Frontend URL: ${process.env.FRONTEND_URL || 'http://localhost:5500'}`);
-});
+if (!isServerless && require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`🚀 Server running on port ${PORT}`);
+    console.log(`📊 Environment: ${process.env.NODE_ENV || 'development'}`);
+    console.log(
+      `🌐 Frontend URL: ${process.env.FRONTEND_URL || 'http://localhost:5500'}`
+    );
+  });
+}
 
+app.connectDB = connectDB;
 module.exports = app;
